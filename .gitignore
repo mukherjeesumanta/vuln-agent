@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.class
+.venv/
+env/
+venv/
+ENV/
+
+# Configuration & Secrets
+.env
+.env.local
+
+# IDEs
+.vscode/
+.idea/
+
+# OS-specific
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
+*.json
+rescan_result.json
+vulnerability-report.csv
+vulnerabilities.json

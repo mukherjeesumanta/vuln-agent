@@ -1,0 +1,2 @@
+[console_scripts]
+vuln-agent = vuln_agent.cli:main
