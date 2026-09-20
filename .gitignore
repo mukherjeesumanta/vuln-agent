@@ -8,7 +8,7 @@ venv/
 ENV/
 
 # Configuration & Secrets
-# .env
+.env
 .env.local
 
 # IDEs
