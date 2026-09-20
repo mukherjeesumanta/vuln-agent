@@ -122,8 +122,11 @@ def test_human_approval_items_skipped(npm_project):
     assert "crypto-old" not in pkg.get("dependencies", {})
 
 
-def test_unknown_package_returns_error(npm_project):
-    """Upgrading a package not in package.json should fail gracefully."""
+def test_unknown_package_falls_back_to_override(npm_project):
+    """
+    Upgrading a package not in package.json (transitive dep) should
+    automatically fall back to an npm override rather than failing.
+    """
     item = make_item("nonexistent-package", "1.0.0", "2.0.0")
 
     with patch("vuln_agent.tools.executor._run_npm", return_value=(True, "")):
@@ -134,5 +137,11 @@ def test_unknown_package_returns_error(npm_project):
         )
 
     fix = result.applied[0]
-    assert fix.success is False
-    assert "not found" in fix.error
+    # The executor should fall back to npm_override and succeed
+    assert fix.success is True
+    assert fix.action == "npm_override"
+
+    # The override must be written into package.json
+    import json
+    pkg = json.loads((npm_project / "package.json").read_text())
+    assert pkg.get("overrides", {}).get("nonexistent-package") == "2.0.0"

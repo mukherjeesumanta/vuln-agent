@@ -10,36 +10,47 @@ Usage:
 
   python -m vuln_agent.cli run --help
 
-Environment variables:
-  OPENAI_API_KEY or ANTHROPIC_API_KEY   — LLM credentials (required)
-  GITHUB_TOKEN                          — GitHub PR creation (required for Phase 8)
-  LLM_PROVIDER                          — "openai" or "anthropic" (default: openai)
-  LLM_MODEL                             — model name (default: gpt-4o)
-  AUTO_APPROVE                          — "true" to skip human gate (default: false)
-  CREATE_DRAFT_PR                       — "true" to create draft PRs (default: true)
-  BASE_BRANCH                           — base branch name (default: main)
+Environment variables (required for LLM — IBM Consulting Advantage gateway):
+  LLM_BASE_URL   — ICA gateway base URL (e.g. https://api.servicesessentials.ibm.com/v1)
+  LLM_MODEL      — model id to use (e.g. gpt-5.4)
+  LLM_API_KEY    — ICA developer API key (bearer token)
+  LLM_MAX_TOKENS — max response tokens (default: 4096)
+
+Other environment variables:
+  GITHUB_TOKEN    — GitHub PR creation (required for Phase 8)
+  AUTO_APPROVE    — "true" to skip human gate (default: false)
+  CREATE_DRAFT_PR — "true" to create draft PRs (default: true)
+  BASE_BRANCH     — base branch name (default: main)
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import sys
 from pathlib import Path
-from typing import Optional
 
 import typer
+from langchain_core.runnables import RunnableConfig
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Confirm
-from rich.syntax import Syntax
 from rich.table import Table
 
 from vuln_agent.agents.workflow import build_graph
-from vuln_agent.config.settings import AgentConfig, get_config
+from vuln_agent.config.settings import get_config
 from vuln_agent.models.state import AgentState
 from vuln_agent.models.vulnerability import RemediationPlan
 
 # ── Setup ─────────────────────────────────────────────────────────────────────
+
+# Force UTF-8 on Windows so Unicode characters (e.g. ⚠ •) render correctly
+# in the legacy Windows console (cp1252 cannot encode them).
+if sys.platform == "win32":
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if isinstance(sys.stderr, io.TextIOWrapper):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 app = typer.Typer(
     name="vuln-agent",
@@ -135,11 +146,6 @@ def run_agent(
         False, "--dry-run",
         help="Analyze and plan only — do not modify the repository",
     ),
-    llm_provider: Optional[str] = typer.Option(
-        None, "--llm-provider",
-        help="LLM provider: openai or anthropic",
-        envvar="LLM_PROVIDER",
-    ),
 ) -> None:
     """
     Analyze npm vulnerabilities and create a PR with automated fixes.
@@ -148,8 +154,6 @@ def run_agent(
 
     # ── Load config ────────────────────────────────────────────────────────────
     cfg = get_config()
-    if llm_provider:
-        cfg.llm_provider = llm_provider
     if auto_approve:
         cfg.auto_approve = True
 
@@ -174,7 +178,7 @@ def run_agent(
     # Use human approval interrupt unless auto_approve
     interrupt_for_approval = not (auto_approve or cfg.auto_approve)
     graph = build_graph(interrupt_for_approval=interrupt_for_approval)
-    thread_config = {"configurable": {"thread_id": "vuln-agent-run", "agent_config": cfg}}
+    thread_config: RunnableConfig = {"configurable": {"thread_id": "vuln-agent-run", "agent_config": cfg}}
 
     console.print(f"[dim]Repository:[/dim] {initial_state.repo_path}")
     console.print(f"[dim]Vuln file :[/dim] {initial_state.vuln_file_path}")

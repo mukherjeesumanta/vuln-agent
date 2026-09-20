@@ -44,14 +44,37 @@ def _worst_severity(severities: list[Severity]) -> Severity:
 # ── Deterministic grouping (before LLM) ──────────────────────────────────────
 
 
+def _highest_version(versions: list[Optional[str]]) -> Optional[str]:
+    """Return the highest valid semver string from a list, or None."""
+    from packaging.version import Version, InvalidVersion
+    best: Optional[str] = None
+    for v in versions:
+        if not v:
+            continue
+        try:
+            if best is None or Version(v) > Version(best):
+                best = v
+        except InvalidVersion:
+            pass
+    return best
+
+
 def _group_by_package_and_target(
     vulns: list[Vulnerability],
 ) -> dict[tuple[str, Optional[str]], list[Vulnerability]]:
     """
-    Group vulnerabilities that share the same (package_name, target_version).
-    One upgrade to target_version resolves all vulnerabilities in the group.
+    Group vulnerabilities by package name, then consolidate to the HIGHEST
+    target version across all vulnerabilities for that package.
+
+    Rationale: when the same package has multiple vuln records pointing to
+    different minimum-fix versions, only upgrading to the highest target
+    actually resolves all of them.  Grouping by (package, lower_target) and
+    (package, higher_target) separately would leave the lower-target group
+    unresolved after the higher-target upgrade is applied.
     """
-    groups: dict[tuple[str, Optional[str]], list[Vulnerability]] = defaultdict(list)
+    # First pass: collect all vulns per package (for actionable items)
+    by_package: dict[str, list[Vulnerability]] = defaultdict(list)
+    non_actionable: dict[tuple[str, Optional[str]], list[Vulnerability]] = defaultdict(list)
 
     for vuln in vulns:
         if vuln.remediation_action in (
@@ -59,10 +82,31 @@ def _group_by_package_and_target(
             RemediationAction.NO_FIX_AVAILABLE,
             RemediationAction.MANUAL_REVIEW,
         ):
-            # These don't group — they are handled individually
-            groups[(vuln.package_name, None)].append(vuln)
+            # Non-actionable items stay separate (keyed with None target)
+            non_actionable[(vuln.package_name, None)].append(vuln)
         else:
-            groups[(vuln.package_name, vuln.target_version)].append(vuln)
+            by_package[vuln.package_name].append(vuln)
+
+    # Second pass: for each package pick the highest target version and
+    # merge all vuln records under that single target key.
+    groups: dict[tuple[str, Optional[str]], list[Vulnerability]] = defaultdict(list)
+
+    for pkg_name, pkg_vulns in by_package.items():
+        target_versions = [v.target_version for v in pkg_vulns]
+        best_target = _highest_version(target_versions)
+        # Rewrite every vuln's target_version to the highest so the executor
+        # always installs the version that covers all known issues.
+        for v in pkg_vulns:
+            if v.target_version != best_target:
+                logger.debug(
+                    "Planner: raising %s target %s → %s to cover all vulns",
+                    pkg_name, v.target_version, best_target,
+                )
+                v.target_version = best_target
+        groups[(pkg_name, best_target)].extend(pkg_vulns)
+
+    # Merge non-actionable items back in
+    groups.update(non_actionable)
 
     return groups
 
@@ -167,22 +211,34 @@ def _llm_refine_plan(items: list[RemediationPlanItem], llm) -> list[RemediationP
 
         # The LLM may reorder or add notes; we only accept its grouping advice,
         # never its version strings (those were already validated by the analyzer).
+
+        # Build a lookup keyed by (package_name, target_version) to handle
+        # the case where the same package appears with different target versions.
+        item_lookup: dict[tuple[str, Optional[str]], RemediationPlanItem] = {
+            (i.package_name, i.target_version): i for i in items
+        }
         refined_items: list[RemediationPlanItem] = []
+        seen_keys: set[tuple[str, Optional[str]]] = set()
+
         for plan_item_data in plan_data.get("plan_items", []):
-            # Find the matching item from our deterministic plan
             pkg = plan_item_data.get("package_name")
-            matching = next((i for i in items if i.package_name == pkg), None)
-            if matching:
-                # Accept notes and approval flags from LLM; ignore version changes
+            # Match on package_name; if multiple items share a name, preserve all.
+            matched = [i for i in items if i.package_name == pkg]
+            for matching in matched:
+                key = (matching.package_name, matching.target_version)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                # Accept notes from LLM; ignore version changes
                 if plan_item_data.get("notes"):
                     matching.notes = (matching.notes or "") + " | " + plan_item_data["notes"]
                 refined_items.append(matching)
-            # If LLM invented a new item, ignore it — we trust only our analysis
+            # If LLM invented a package we don't know about, ignore it.
 
         # Add any items the LLM dropped (never remove items)
-        llm_packages = {i.package_name for i in refined_items}
         for item in items:
-            if item.package_name not in llm_packages:
+            key = (item.package_name, item.target_version)
+            if key not in seen_keys:
                 refined_items.append(item)
 
         return refined_items

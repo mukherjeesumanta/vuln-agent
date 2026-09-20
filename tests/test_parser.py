@@ -24,12 +24,12 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 class TestJsonParser:
     def test_parse_snyk_json_fixture(self):
-        vulns, errors = parse_snyk_json(FIXTURES / "vulnerabilities.json")
+        vulns, errors, safe_versions = parse_snyk_json(FIXTURES / "vulnerabilities.json")
         assert len(errors) == 0
         assert len(vulns) == 5
 
     def test_lodash_parsed_correctly(self):
-        vulns, _ = parse_snyk_json(FIXTURES / "vulnerabilities.json")
+        vulns, _, _safe = parse_snyk_json(FIXTURES / "vulnerabilities.json")
         lodash = next(v for v in vulns if v.package_name == "lodash")
 
         assert lodash.vuln_id == "SNYK-JS-LODASH-1040724"
@@ -40,33 +40,68 @@ class TestJsonParser:
         assert lodash.dependency_type == DependencyType.DIRECT  # from path len == 2
 
     def test_transitive_detected(self):
-        vulns, _ = parse_snyk_json(FIXTURES / "vulnerabilities.json")
+        vulns, _, _safe = parse_snyk_json(FIXTURES / "vulnerabilities.json")
         qs = next(v for v in vulns if v.package_name == "qs")
         assert qs.dependency_type == DependencyType.TRANSITIVE
 
     def test_severity_normalisation(self):
-        vulns, _ = parse_snyk_json(FIXTURES / "vulnerabilities.json")
+        vulns, _, _safe = parse_snyk_json(FIXTURES / "vulnerabilities.json")
         crypto = next(v for v in vulns if v.package_name == "crypto-old")
         assert crypto.severity == Severity.CRITICAL
+
+    def test_safe_versions_extracted_from_remediation_block(self, tmp_path):
+        """remediation.upgrade[pkg].upgradeTo is parsed into safe_versions."""
+        import json
+        data = {
+            "vulnerabilities": [
+                {
+                    "id": "SNYK-JS-AXIOS-1",
+                    "packageName": "axios",
+                    "version": "0.21.1",
+                    "severity": "high",
+                    "upgradePath": [False, "axios@0.33.0"],
+                    "from": ["app@1.0.0", "axios@0.21.1"],
+                    "title": "SSRF",
+                }
+            ],
+            "remediation": {
+                "upgrade": {
+                    "axios@0.21.1": {
+                        "upgradeTo": "axios@0.33.0",
+                        "vulns": ["SNYK-JS-AXIOS-1"],
+                    }
+                }
+            },
+        }
+        f = tmp_path / "with_remediation.json"
+        f.write_text(json.dumps(data))
+        vulns, errors, safe_versions = parse_snyk_json(f)
+        assert errors == []
+        assert len(vulns) == 1
+        # safe_versions should hold the package-level target
+        assert safe_versions == {"axios": "0.33.0"}
+        # and the vuln's fixed_version should be overwritten with it
+        assert vulns[0].fixed_version == "0.33.0"
 
     def test_empty_json(self, tmp_path):
         f = tmp_path / "empty.json"
         f.write_text('{"vulnerabilities": []}')
-        vulns, errors = parse_snyk_json(f)
+        vulns, errors, safe_versions = parse_snyk_json(f)
         assert vulns == []
         assert errors == []
+        assert safe_versions == {}
 
     def test_invalid_json(self, tmp_path):
         f = tmp_path / "bad.json"
         f.write_text("this is not json")
-        vulns, errors = parse_snyk_json(f)
+        vulns, errors, safe_versions = parse_snyk_json(f)
         assert vulns == []
         assert len(errors) > 0
 
     def test_unrecognised_schema(self, tmp_path):
         f = tmp_path / "unknown.json"
         f.write_text('{"someUnknownField": "value", "meta": {}}')
-        vulns, errors = parse_snyk_json(f)
+        vulns, errors, safe_versions = parse_snyk_json(f)
         assert len(errors) > 0
         assert "Unrecognised" in errors[0]
 
@@ -88,11 +123,12 @@ class TestJsonParser:
         import json
         f = tmp_path / "audit.json"
         f.write_text(json.dumps(audit_data))
-        vulns, errors = parse_snyk_json(f)
+        vulns, errors, safe_versions = parse_snyk_json(f)
         assert len(vulns) == 1
         assert vulns[0].package_name == "lodash"
         assert vulns[0].fixed_version == "4.17.21"
         assert vulns[0].dependency_type == DependencyType.DIRECT
+        assert safe_versions == {}  # npm audit format has no remediation block
 
 
 class TestCsvParser:
@@ -129,17 +165,18 @@ class TestCsvParser:
 
 class TestAutoDetect:
     def test_detects_json(self):
-        vulns, _ = parse_vulnerabilities(str(FIXTURES / "vulnerabilities.json"))
+        vulns, _, _safe = parse_vulnerabilities(str(FIXTURES / "vulnerabilities.json"))
         assert len(vulns) > 0
 
     def test_detects_csv(self):
-        vulns, _ = parse_vulnerabilities(str(FIXTURES / "vulnerabilities.csv"))
+        vulns, _, _safe = parse_vulnerabilities(str(FIXTURES / "vulnerabilities.csv"))
         assert len(vulns) > 0
 
     def test_missing_file(self):
-        vulns, errors = parse_vulnerabilities("/nonexistent/path.json")
+        vulns, errors, safe_versions = parse_vulnerabilities("/nonexistent/path.json")
         assert vulns == []
         assert len(errors) > 0
+        assert safe_versions == {}
 
 
 class TestDeduplication:

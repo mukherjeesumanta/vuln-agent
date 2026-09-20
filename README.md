@@ -15,7 +15,7 @@ inspect_repository       (deterministic)
      ↓
 parse_vulnerabilities    (deterministic)
      ↓
-analyze_vulnerabilities  (LLM — GPT-4o / Claude)
+analyze_vulnerabilities  (LLM — ICA gateway)
      ↓
 plan_remediation         (LLM + deterministic)
      ↓
@@ -55,14 +55,29 @@ final_report
 
 ### 1. Install
 
+**On macOS / Linux:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+**On Windows (PowerShell):**
 ```powershell
 python -m venv .venv
-.venv\Scripts\activate
+.venv\Scripts\Activate.ps1
 pip install -e .
 ```
 
 ### 2. Configure
 
+**On macOS / Linux:**
+```bash
+cp .env.example .env
+# Edit .env with your API keys
+```
+
+**On Windows:**
 ```powershell
 Copy-Item .env.example .env
 # Edit .env with your API keys
@@ -72,7 +87,10 @@ Required environment variables:
 
 | Variable | Required | Description |
 |---|---|---|
-| `OPENAI_API_KEY` | ✅ (or Anthropic) | LLM for analysis |
+| `LLM_BASE_URL` | ✅ | ICA gateway base URL |
+| `LLM_MODEL` | ✅ | Model ID to use, e.g. `gpt-5.4` |
+| `LLM_API_KEY` | ✅ | ICA developer API key (bearer token) |
+| `LLM_MAX_TOKENS` | optional | Max response tokens. Default: `4096` |
 | `GITHUB_TOKEN` | ✅ for PR creation | Fine-grained PAT with `repo` scope |
 | `GITHUB_REPO` | ✅ for PR creation | `owner/repo` format |
 | `BASE_BRANCH` | optional | Default: `main` |
@@ -90,6 +108,16 @@ snyk test --json > /path/to/your/project/vulnerabilities/vulnerabilities.json
 
 ### 4. Run
 
+**On macOS / Linux:**
+```bash
+vuln-agent run \
+  --repo-path /path/to/your/project \
+  --vuln-file /path/to/your/project/vulnerabilities/vulnerabilities.json \
+  --github-repo your-org/your-repo \
+  --base-branch main
+```
+
+**On Windows (PowerShell):**
 ```powershell
 vuln-agent run `
   --repo-path C:\path\to\your\project `
@@ -108,6 +136,19 @@ The agent will:
 
 ### 5. Utility commands
 
+**macOS / Linux:**
+```bash
+# Just parse a vulnerability file (no repo changes)
+vuln-agent parse vulnerabilities.json
+
+# Just inspect a repository
+vuln-agent inspect /path/to/your/project
+
+# Dry run (analyze + plan only, no modifications)
+vuln-agent run --repo-path /path/to/project --vuln-file vulnerabilities.json --dry-run
+```
+
+**Windows (PowerShell):**
 ```powershell
 # Just parse a vulnerability file (no repo changes)
 vuln-agent parse vulnerabilities.json
@@ -116,7 +157,7 @@ vuln-agent parse vulnerabilities.json
 vuln-agent inspect C:\path\to\your\project
 
 # Dry run (analyze + plan only, no modifications)
-vuln-agent run --repo-path ... --vuln-file ... --dry-run
+vuln-agent run --repo-path C:\path\to\project --vuln-file vulnerabilities.json --dry-run
 ```
 
 ---
@@ -242,7 +283,9 @@ Only do this if:
 
 | Error | Solution |
 |---|---|
-| `OPENAI_API_KEY environment variable is not set` | Add key to `.env` file |
+| `ANTHROPIC_AUTH_TOKEN environment variable is not set` | Add token to `.env` file |
+| `ANTHROPIC_BASE_URL environment variable is not set` | Add base URL to `.env` file |
+| `ANTHROPIC_DEFAULT_OPUS_MODEL environment variable is not set` | Add model name to `.env` file |
 | `GITHUB_TOKEN environment variable is not set` | Generate token at github.com/settings/tokens |
 | `Repository path does not exist` | Check `--repo-path` argument |
 | `Base branch 'main' not found` | Set `--base-branch` to your actual branch name |

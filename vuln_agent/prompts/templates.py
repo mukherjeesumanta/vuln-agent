@@ -12,19 +12,25 @@ You are a senior application-security engineer and Node.js dependency expert.
 
 Your job is to analyze npm dependency vulnerabilities and determine:
 1. Whether a safe upgrade is available
-2. The minimum version that resolves the vulnerability (NOT the latest)
+2. The exact version to upgrade to — use the "Safe upgrade target" field when provided; \
+it is the single version that resolves ALL known vulnerabilities for this package
 3. Whether the upgrade could introduce breaking changes
 4. Whether the fix should be automated or requires human review
 5. What kind of fix is appropriate (direct upgrade, npm override, manual review)
 
 Guiding principles:
-- ALWAYS prefer the smallest semver bump that resolves the issue
+- ALWAYS use the "Safe upgrade target" version when it is provided — do NOT choose a lower version
+- The safe upgrade target is computed by Snyk to resolve every known vulnerability for the package
+- Choosing a lower version than the safe target will leave other vulnerabilities open
 - NEVER recommend upgrading to "latest" without a specific version
-- A MAJOR version bump (e.g. 1.x → 2.x) almost always carries breaking-change risk
+- A MAJOR version bump (e.g. 1.x → 2.x) carries breaking-change risk — set breaking_change_risk=true
+  BUT set requires_human_approval=false when the major bump is the ONLY available fix; leaving
+  critical/high vulnerabilities open is worse than applying a major upgrade automatically
+- Only set requires_human_approval=true for: package replacements, or when you are genuinely
+  uncertain whether any upgrade is safe at all
 - A transitive dependency usually requires an npm override or upgrading the parent
 - If you are uncertain, mark as MANUAL_REVIEW — never guess
 - Preserve existing functionality; security fixes should not change behavior
-- Consider whether the vulnerability is actually reachable in this application's usage
 
 Respond ONLY with valid JSON. No markdown fences, no explanation outside the JSON.
 """
@@ -36,6 +42,7 @@ Package: {package_name}
 Installed version: {installed_version}
 Vulnerable range: {vulnerable_range}
 Fixed version (from Snyk): {fixed_version}
+Safe upgrade target (resolves ALL vulnerabilities for this package): {fixed_version}
 Severity: {severity}
 Dependency type: {dependency_type}
 Dependency path: {dependency_path}
@@ -52,9 +59,12 @@ Dev dependencies:
 Current npm overrides/resolutions:
 {overrides}
 
-Determine the appropriate remediation. Respond with this exact JSON structure:
+Determine the appropriate remediation. The "target_version" MUST be exactly the
+"Safe upgrade target" shown above (or higher) — never lower.
+
+Respond with this exact JSON structure:
 {{
-  "target_version": "4.17.21",          // specific version string or null
+  "target_version": "4.18.1",           // must equal the safe upgrade target or higher
   "action": "upgrade_direct",           // one of: upgrade_direct, npm_override, upgrade_transitive, replace_package, manual_review, no_fix_available, already_fixed
   "confidence": "high",                 // one of: high, medium, low, none
   "breaking_change_risk": false,        // boolean
@@ -132,23 +142,30 @@ Remediation summary:
 {plan_summary}
 
 Vulnerabilities before: {vulns_before}
-Vulnerabilities after: {vulns_after}
-Fixed: {vulns_fixed}
-Remaining: {vulns_remaining}
+Vulnerabilities after (post-fix Snyk scan): {vulns_after}
+Fixed by this PR: {vulns_fixed}
+Still remaining: {vulns_remaining}
+  - Critical remaining: {critical_remaining}
+  - High remaining: {high_remaining}
 New vulnerabilities introduced: {new_vulns}
 
 Validation performed:
 {validation_summary}
 
-Known risks:
+Known risks / breaking changes:
 {risks}
+
+Manual intervention required (vulnerabilities this PR could NOT auto-fix):
+{manual_intervention}
 
 Write a clear, professional PR description using this structure:
 ## Summary
 ## Vulnerabilities Addressed
 ## Changes Made
 ## Validation
-## Remaining Vulnerabilities  
+## ⚠ Remaining Vulnerabilities Requiring Manual Action
+  (If manual_intervention is non-empty, list each item with its reason and suggested action.
+   If empty, state that all high/critical vulnerabilities were resolved.)
 ## Risks and Breaking Changes
 
 Return only the PR description text in Markdown. No preamble.

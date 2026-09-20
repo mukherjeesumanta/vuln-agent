@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import datetime
 from typing import Annotated, Any, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from vuln_agent.models.vulnerability import (
     RemediationPlan,
@@ -44,6 +44,10 @@ class ValidationResult(BaseModel):
     vulns_after: int = 0
     new_vulns_introduced: int = 0
     output: str = ""
+    # Final Snyk check counters
+    final_critical: int = 0
+    final_high: int = 0
+    final_total: int = 0
 
 
 class AgentState(BaseModel):
@@ -77,6 +81,12 @@ class AgentState(BaseModel):
     workspace_packages: list[str] = Field(default_factory=list)
     vulnerabilities: list[Vulnerability] = Field(default_factory=list)
     parse_errors: list[str] = Field(default_factory=list)
+    has_test_script: bool = False
+    has_build_script: bool = False
+    has_lint_script: bool = False
+    # Package-level safe upgrade targets from ``remediation.upgrade`` in the
+    # Snyk JSON — maps package name → single version that resolves ALL vulns.
+    snyk_safe_versions: dict[str, str] = Field(default_factory=dict)
 
     # ── Phase 2 outputs (analyzer) ────────────────────────────────────────────
     analyzed_vulnerabilities: list[Vulnerability] = Field(default_factory=list)
@@ -92,6 +102,11 @@ class AgentState(BaseModel):
     # ── Phase 5 outputs (executor) ────────────────────────────────────────────
     changed_files: list[str] = Field(default_factory=list)
     applied_fixes: list[dict[str, Any]] = Field(default_factory=list)
+    # Tracks whether the second-pass override attempt has already been made
+    # so the workflow does not loop indefinitely.
+    second_pass_attempted: bool = False
+    # Package names with remaining high/critical vulns after first validation
+    remaining_high_critical_pkgs: list[str] = Field(default_factory=list)
 
     # ── Phase 6 outputs (validator) ──────────────────────────────────────────
     validation: ValidationResult = Field(default_factory=ValidationResult)
@@ -106,13 +121,18 @@ class AgentState(BaseModel):
     pr_url: Optional[str] = None
     pr_number: Optional[int] = None
 
+    # ── Phase 9 outputs (final snyk check) ───────────────────────────────────
+    # Each entry is a dict with keys: package_name, installed_version, severity,
+    # title, vuln_id, reason, suggested_action
+    manual_intervention_items: list[dict[str, str]] = Field(default_factory=list)
+    final_snyk_check_output: str = ""
+
     # ── Cross-cutting ─────────────────────────────────────────────────────────
     error: Optional[str] = None          # fatal error — stops the graph
     warnings: list[str] = Field(default_factory=list)
     audit_log: Annotated[list[AuditEntry], _append] = Field(default_factory=list)
 
-    class Config:
-        arbitrary_types_allowed = True
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def log(self, node: str, action: str, detail: str = "", success: bool = True) -> None:
         """Append an audit entry in-place (safe within a node)."""

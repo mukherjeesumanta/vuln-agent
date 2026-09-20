@@ -26,7 +26,6 @@ from typing import Optional
 
 from vuln_agent.models.vulnerability import (
     DependencyType,
-    Severity,
     Vulnerability,
 )
 
@@ -159,9 +158,9 @@ def _record_to_vulnerability(record: dict, source: str) -> Optional[Vulnerabilit
         fixed_version = _probe(record, _FIELD_MAP["fixed_version"])
 
     # ── CVE ───────────────────────────────────────────────────────────────────
+    # _probe already coerces list values to their first element via _coerce_str,
+    # so cve_raw is always a str or None here — no list check needed.
     cve_raw = _probe(record, _FIELD_MAP["cve"])
-    if isinstance(cve_raw, list):
-        cve_raw = cve_raw[0] if cve_raw else None
 
     return Vulnerability(
         vuln_id=vuln_id,
@@ -171,8 +170,8 @@ def _record_to_vulnerability(record: dict, source: str) -> Optional[Vulnerabilit
         installed_version=installed_version,
         vulnerable_range=_probe(record, _FIELD_MAP["vulnerable_range"]),
         fixed_version=fixed_version,
-        severity=severity_raw,
-        dependency_type=dep_type,
+        severity=Vulnerability.normalise_severity(severity_raw),
+        dependency_type=Vulnerability.normalise_dependency_type(dep_type),
         dependency_path=dep_path,
         raw=record,
     )
@@ -181,7 +180,47 @@ def _record_to_vulnerability(record: dict, source: str) -> Optional[Vulnerabilit
 # ── Public parser functions ───────────────────────────────────────────────────
 
 
-def parse_snyk_json(path: Path) -> tuple[list[Vulnerability], list[str]]:
+def _read_file_text_safe(path: Path) -> str:
+    """Read a text file with robust encoding detection (UTF-8, UTF-8-BOM, UTF-16, latin1)."""
+    raw_bytes = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-8", "latin-1"):
+        try:
+            return raw_bytes.decode(enc)
+        except (UnicodeDecodeError, ValueError):
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _extract_snyk_safe_versions(data: dict) -> dict[str, str]:
+    """
+    Extract the package-level safe upgrade targets from the Snyk
+    ``remediation.upgrade`` block.
+
+    Snyk already computes the single version that resolves ALL
+    vulnerabilities for a given package — e.g.:
+      "remediation": {
+        "upgrade": {
+          "axios@0.21.3": { "upgradeTo": "axios@0.33.0", ... }
+        }
+      }
+
+    Returns a dict keyed by *package name* (no version suffix):
+      {"axios": "0.33.0", "lodash": "4.18.1", ...}
+    """
+    safe: dict[str, str] = {}
+    remediation = data.get("remediation", {})
+    upgrade_block = remediation.get("upgrade", {})
+    for _pkg_at_ver, upgrade_info in upgrade_block.items():
+        if not isinstance(upgrade_info, dict):
+            continue
+        upgrade_to = upgrade_info.get("upgradeTo", "")
+        if "@" in upgrade_to:
+            pkg_name, safe_version = upgrade_to.rsplit("@", 1)
+            safe[pkg_name] = safe_version
+    return safe
+
+
+def parse_snyk_json(path: Path) -> tuple[list[Vulnerability], list[str], dict[str, str]]:
     """
     Parse a Snyk JSON export.
 
@@ -190,40 +229,50 @@ def parse_snyk_json(path: Path) -> tuple[list[Vulnerability], list[str]]:
       Shape B: {"issues": {"vulnerabilities": [...]}}  ← Snyk monitor export
       Shape C: flat list [...]                    ← some CI integrations
       Shape D: npm audit JSON {"vulnerabilities": {pkg: {...}}}
+
+    Returns (vulnerabilities, errors, safe_versions) where safe_versions is a
+    dict mapping package name → the single Snyk-recommended upgrade version
+    that resolves ALL known vulnerabilities for that package.
     """
     errors: list[str] = []
     vulnerabilities: list[Vulnerability] = []
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        content = _read_file_text_safe(path)
+        data = json.loads(content)
     except json.JSONDecodeError as exc:
-        return [], [f"JSON parse error: {exc}"]
+        return [], [f"JSON parse error: {exc}"], {}
     except OSError as exc:
-        return [], [f"Cannot read file: {exc}"]
+        return [], [f"Cannot read file: {exc}"], {}
 
     records: list[dict] = []
+    safe_versions: dict[str, str] = {}
 
     if isinstance(data, list):
-        # Shape C
+        # Shape C — no remediation block available
         records = data
 
     elif isinstance(data, dict):
         # Shape A
         if "vulnerabilities" in data and isinstance(data["vulnerabilities"], list):
             records = data["vulnerabilities"]
+            safe_versions = _extract_snyk_safe_versions(data)
 
         # Shape B
         elif "issues" in data and isinstance(data["issues"], dict):
             records = data["issues"].get("vulnerabilities", [])
+            safe_versions = _extract_snyk_safe_versions(data)
 
         # npm audit JSON (Shape D) — different schema entirely
         elif "vulnerabilities" in data and isinstance(data["vulnerabilities"], dict):
-            return _parse_npm_audit_json(data)
+            vulns, errs = _parse_npm_audit_json(data)
+            return vulns, errs, {}
 
         # Snyk container or IaC exports sometimes wrap in "result"
         elif "result" in data and isinstance(data["result"], dict):
             inner = data["result"]
             records = inner.get("vulnerabilities", [])
+            safe_versions = _extract_snyk_safe_versions(data)
 
         else:
             errors.append(
@@ -231,14 +280,20 @@ def parse_snyk_json(path: Path) -> tuple[list[Vulnerability], list[str]]:
                 "Expected 'vulnerabilities' array at root or under 'issues'. "
                 f"Top-level keys found: {list(data.keys())}"
             )
-            return [], errors
+            return [], errors, {}
 
     for record in records:
         vuln = _record_to_vulnerability(record, "snyk_json")
         if vuln:
+            # Overwrite the per-vuln fixed_version with the package-level safe
+            # upgrade target when available — this ensures the agent targets the
+            # single version that resolves ALL vulnerabilities for the package,
+            # not just the minimum fix for this one record.
+            if vuln.package_name in safe_versions:
+                vuln.fixed_version = safe_versions[vuln.package_name]
             vulnerabilities.append(vuln)
 
-    return vulnerabilities, errors
+    return vulnerabilities, errors, safe_versions
 
 
 def _parse_npm_audit_json(data: dict) -> tuple[list[Vulnerability], list[str]]:
@@ -285,11 +340,11 @@ def _parse_npm_audit_json(data: dict) -> tuple[list[Vulnerability], list[str]]:
         if isinstance(fix_available, dict):
             fixed_version = fix_available.get("version")
 
-        installed_version = pkg_data.get("version", "unknown")
-        if not installed_version or installed_version == "unknown":
-            # Try to extract from nodes path
-            nodes = pkg_data.get("nodes", [])
-            installed_version = "unknown"
+        installed_version = pkg_data.get("version", "unknown") or "unknown"
+        # Note: npm audit JSON does not include the installed version in the package
+        # advisory entry; "version" is only present for some lock-file formats.
+        # nodes paths (e.g. "node_modules/lodash") don't encode a version, so we
+        # leave installed_version as "unknown" when unavailable.
 
         vulns.append(
             Vulnerability(
@@ -323,7 +378,7 @@ def parse_snyk_csv(path: Path) -> tuple[list[Vulnerability], list[str]]:
     vulnerabilities: list[Vulnerability] = []
 
     try:
-        text = path.read_text(encoding="utf-8-sig")  # strip BOM if present
+        text = _read_file_text_safe(path)
     except OSError as exc:
         return [], [f"Cannot read CSV: {exc}"]
 
@@ -392,8 +447,8 @@ def parse_snyk_csv(path: Path) -> tuple[list[Vulnerability], list[str]]:
                 installed_version=installed_version,
                 vulnerable_range=resolve(row, "vulnerable_range"),
                 fixed_version=resolve(row, "fixed_version"),
-                severity=severity_raw,
-                dependency_type=dep_type,
+                severity=Vulnerability.normalise_severity(severity_raw),
+                dependency_type=Vulnerability.normalise_dependency_type(dep_type),
                 dependency_path=dep_path,
                 raw=dict(row),
             )
@@ -402,28 +457,36 @@ def parse_snyk_csv(path: Path) -> tuple[list[Vulnerability], list[str]]:
     return vulnerabilities, errors
 
 
-def parse_vulnerabilities(file_path: str) -> tuple[list[Vulnerability], list[str]]:
+def parse_vulnerabilities(
+    file_path: str,
+) -> tuple[list[Vulnerability], list[str], dict[str, str]]:
     """
     Entry point: auto-detect format and parse.
-    Returns (vulnerabilities, errors).
+
+    Returns (vulnerabilities, errors, safe_versions) where safe_versions maps
+    package name → the Snyk-recommended version that resolves ALL known
+    vulnerabilities for that package (from ``remediation.upgrade``).
+    For CSV and npm-audit sources the safe_versions dict will be empty.
     """
     path = Path(file_path)
     if not path.exists():
-        return [], [f"File not found: {file_path}"]
+        return [], [f"File not found: {file_path}"], {}
     if not path.is_file():
-        return [], [f"Not a file: {file_path}"]
+        return [], [f"Not a file: {file_path}"], {}
 
     suffix = path.suffix.lower()
     if suffix == ".json":
         return parse_snyk_json(path)
     elif suffix == ".csv":
-        return parse_snyk_csv(path)
+        vulns, errors = parse_snyk_csv(path)
+        return vulns, errors, {}
     else:
         # Try JSON first, then CSV
-        vulns, errors = parse_snyk_json(path)
+        vulns, errors, safe_versions = parse_snyk_json(path)
         if vulns:
-            return vulns, errors
-        return parse_snyk_csv(path)
+            return vulns, errors, safe_versions
+        csv_vulns, csv_errors = parse_snyk_csv(path)
+        return csv_vulns, csv_errors, {}
 
 
 def deduplicate_vulnerabilities(vulns: list[Vulnerability]) -> list[Vulnerability]:

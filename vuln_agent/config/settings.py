@@ -7,13 +7,23 @@ All runtime configuration is read from:
   3. Defaults defined here
 
 NEVER hardcode credentials. NEVER commit .env files.
+
+Required environment variables for LLM (IBM Consulting Advantage gateway):
+  LLM_BASE_URL   — ICA gateway base URL
+                   (e.g. https://api.servicesessentials.ibm.com/v1)
+  LLM_MODEL      — model id from GET /chat-models/models
+                   (e.g. gpt-5.4)
+  LLM_API_KEY    — ICA developer API key (bearer token)
+  LLM_MAX_TOKENS — maximum tokens in the response (default: 4096)
+
+The ICA gateway is OpenAI-compatible; requests go to
+  POST {LLM_BASE_URL}/chat-models/chat/completions
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -23,20 +33,10 @@ load_dotenv()
 
 @dataclass
 class AgentConfig:
-    # ── LLM provider ─────────────────────────────────────────────────────────
-    # Set exactly ONE of these environment variables:
-    #   OPENAI_API_KEY   → uses GPT-4o by default
-    #   ANTHROPIC_API_KEY → uses Claude 3.5 Sonnet by default
-    llm_provider: str = field(
-        default_factory=lambda: os.environ.get("LLM_PROVIDER", "openai")
+    # ── LLM ──────────────────────────────────────────────────────────────────
+    llm_max_tokens: int = field(
+        default_factory=lambda: int(os.environ.get("LLM_MAX_TOKENS", "4096"))
     )
-    llm_model: str = field(
-        default_factory=lambda: os.environ.get(
-            "LLM_MODEL",
-            "gpt-4o"   # change to "claude-3-5-sonnet-20241022" for Anthropic
-        )
-    )
-    llm_temperature: float = 0.0   # Always 0 for analysis/planning tasks
 
     # ── GitHub ────────────────────────────────────────────────────────────────
     # GITHUB_TOKEN is read directly in pr_manager.py — never stored in config
@@ -81,45 +81,53 @@ class AgentConfig:
     )
 
     # ── Safety overrides ──────────────────────────────────────────────────────
-    # Set ALLOW_DIRTY_TREE=true to run even with uncommitted changes (will stash them)
     allow_dirty_tree: bool = field(
         default_factory=lambda: os.environ.get("ALLOW_DIRTY_TREE", "true").lower() == "true"
     )
 
     def get_llm(self):
-        """Instantiate the configured LLM. Reads API key from environment."""
-        if self.llm_provider == "openai":
-            from langchain_openai import ChatOpenAI
-            api_key = os.environ.get("OPENAI_API_KEY")
-            base_url = os.environ.get("OPENAI_API_BASE")
-            if not api_key:
-                raise ValueError(
-                    "OPENAI_API_KEY environment variable is not set. "
-                    "Set it in your .env file or shell environment."
-                )
-            return ChatOpenAI(
-                model=self.llm_model,
-                temperature=self.llm_temperature,
-                api_key=api_key,
-                base_url=base_url,
-            )
-        elif self.llm_provider == "anthropic":
-            from langchain_anthropic import ChatAnthropic
-            api_key = os.environ.get("ANTHROPIC_API_KEY")
-            if not api_key:
-                raise ValueError(
-                    "ANTHROPIC_API_KEY environment variable is not set."
-                )
-            return ChatAnthropic(
-                model=self.llm_model,
-                temperature=self.llm_temperature,
-                api_key=api_key,
-            )
-        else:
+        """Instantiate the LLM client for the IBM Consulting Advantage gateway.
+
+        The ICA gateway exposes an OpenAI-compatible API, so we use ChatOpenAI
+        pointed at: {LLM_BASE_URL}/chat-models
+
+        Required env vars:
+          LLM_API_KEY    — ICA developer API key (bearer token)
+          LLM_BASE_URL   — ICA base URL, e.g. https://api.servicesessentials.ibm.com/v1
+          LLM_MODEL      — model id, e.g. gpt-5.4
+          LLM_MAX_TOKENS — max response tokens (default: 4096)
+        """
+        from langchain_openai import ChatOpenAI
+
+        api_key = os.environ.get("LLM_API_KEY", "").strip()
+        if not api_key:
             raise ValueError(
-                f"Unknown LLM_PROVIDER: '{self.llm_provider}'. "
-                "Supported values: 'openai', 'anthropic'"
+                "LLM_API_KEY is not set. Add it to your .env file."
             )
+
+        base_url = os.environ.get("LLM_BASE_URL", "").strip()
+        if not base_url:
+            raise ValueError(
+                "LLM_BASE_URL is not set. Add it to your .env file."
+            )
+
+        model = os.environ.get("LLM_MODEL", "").strip()
+        if not model:
+            raise ValueError(
+                "LLM_MODEL is not set. Add it to your .env file. "
+                "Example: LLM_MODEL=gpt-5.4"
+            )
+
+        # ICA's chat-models namespace is the OpenAI-compatible endpoint.
+        # ChatOpenAI appends /chat/completions automatically.
+        ica_base = base_url.rstrip("/") + "/chat-models"
+
+        return ChatOpenAI(
+            model=model,
+            max_tokens=self.llm_max_tokens,  # type: ignore[call-arg]
+            base_url=ica_base,
+            api_key=api_key,  # type: ignore[arg-type]
+        )
 
 
 # Singleton config instance

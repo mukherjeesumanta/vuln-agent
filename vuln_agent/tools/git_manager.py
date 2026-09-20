@@ -75,19 +75,35 @@ def _run(
 def generate_branch_name(repo_path: Path, suffix: Optional[str] = None) -> str:
     """
     Generate a branch name following: fix/vulnerability-fixes-DD-MM-YYYY
-    If that branch exists, append a counter: fix/vulnerability-fixes-DD-MM-YYYY-2
+    If that branch exists (locally OR on the remote), append a counter:
+      fix/vulnerability-fixes-DD-MM-YYYY-2, -3, …
     """
     today = datetime.now().strftime("%d-%m-%Y")
     base_name = f"fix/vulnerability-fixes-{today}"
     if suffix:
         base_name = f"{base_name}-{suffix}"
 
-    result = _run(
+    # Collect local branches matching the pattern
+    local_result = _run(
         ["git", "branch", "--list", f"{base_name}*"],
         repo_path,
         check=False,
     )
-    existing = [b.strip().lstrip("* ") for b in result.stdout.splitlines() if b.strip()]
+    local = {b.strip().lstrip("* ") for b in local_result.stdout.splitlines() if b.strip()}
+
+    # Collect remote branches matching the pattern (already fetched via fetch_remote)
+    remote_result = _run(
+        ["git", "branch", "-r", "--list", f"*/{base_name}*"],
+        repo_path,
+        check=False,
+    )
+    # Strip the "origin/" prefix so names are comparable to local ones
+    remote = {
+        b.strip().lstrip("* ").split("/", 1)[-1]
+        for b in remote_result.stdout.splitlines() if b.strip()
+    }
+
+    existing = local | remote
 
     if base_name not in existing:
         return base_name

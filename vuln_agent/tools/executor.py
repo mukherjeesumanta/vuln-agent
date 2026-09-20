@@ -26,12 +26,17 @@ Key safety rules:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+# On Windows, npm is a .cmd wrapper — bare "npm" is not executable by subprocess
+_NPM = "npm.cmd" if sys.platform == "win32" else "npm"
 
 from vuln_agent.models.vulnerability import RemediationAction, RemediationPlanItem
 
@@ -69,7 +74,7 @@ def _run_npm(
     timeout: int = 300,
 ) -> tuple[bool, str]:
     """Run an npm command. Returns (success, output)."""
-    cmd = ["npm"] + args
+    cmd = [_NPM] + args
     logger.info("Running: %s", " ".join(cmd))
     try:
         result = subprocess.run(
@@ -152,7 +157,7 @@ def _apply_direct_upgrade(
         prefix = old_spec[0]
 
     new_spec = f"{prefix}{item.target_version}"
-    backup_json = dict(package_json)  # shallow copy for rollback
+    backup_json = copy.deepcopy(package_json)  # deep copy — nested dicts (overrides, etc.) must be independent
 
     # Write new version
     package_json[section][item.package_name] = new_spec
@@ -163,9 +168,8 @@ def _apply_direct_upgrade(
     success, output = _run_npm(["install"], repo_root)
 
     if not success:
-        # Rollback the package.json change
+        # Rollback the package.json change (backup_json is a deep copy — safe to write as-is)
         logger.warning("npm install failed — reverting package.json for %s", item.package_name)
-        backup_json[section][item.package_name] = old_spec
         _write_package_json(pkg_path, backup_json)
         return AppliedFix(
             package_name=item.package_name,
@@ -202,6 +206,8 @@ def _apply_npm_override(
     Yarn uses "resolutions" — we write both for compatibility.
     """
     package_json = _read_package_json(pkg_path)
+    backup_json = copy.deepcopy(package_json)  # snapshot before any mutation
+
     overrides = package_json.setdefault("overrides", {})
     old_override = overrides.get(item.package_name)
 
@@ -221,12 +227,8 @@ def _apply_npm_override(
     success, output = _run_npm(["install"], repo_root)
 
     if not success:
-        # Rollback
-        if old_override is None:
-            del package_json["overrides"][item.package_name]
-        else:
-            package_json["overrides"][item.package_name] = old_override
-        _write_package_json(pkg_path, package_json)
+        # Rollback — restore the full pre-mutation snapshot (covers overrides + resolutions)
+        _write_package_json(pkg_path, backup_json)
         return AppliedFix(
             package_name=item.package_name,
             action=item.action.value,
@@ -247,6 +249,85 @@ def _apply_npm_override(
         vulnerability_ids=item.vulnerability_ids,
         success=True,
     )
+
+
+# ── Second-pass: override residual high/critical packages ────────────────────
+
+
+def apply_npm_overrides_for_packages(
+    packages: dict[str, str],
+    pkg_path: Path,
+    repo_root: Path,
+) -> "ExecutionResult":
+    """
+    Bulk-apply npm overrides for a set of {package_name: target_version} pairs.
+
+    Used as a second-pass after the first validation still finds high/critical
+    vulnerabilities.  Writes all overrides in a single package.json edit and
+    then runs npm install once.
+
+    Returns an ExecutionResult describing what was changed.
+    """
+    result = ExecutionResult()
+    if not packages:
+        return result
+
+    package_json = _read_package_json(pkg_path)
+    backup_json = copy.deepcopy(package_json)
+    overrides = package_json.setdefault("overrides", {})
+    changed: list[tuple[str, str, str]] = []  # (name, old, new)
+
+    for pkg_name, target_ver in packages.items():
+        old = overrides.get(pkg_name, "<not set>")
+        overrides[pkg_name] = target_ver
+        changed.append((pkg_name, old, target_ver))
+        logger.info("Second-pass override: %s → %s (was: %s)", pkg_name, target_ver, old)
+
+    # Also update "resolutions" for Yarn compatibility if present
+    resolutions = package_json.get("resolutions", {})
+    if resolutions:
+        for pkg_name, target_ver in packages.items():
+            resolutions[pkg_name] = target_ver
+
+    _write_package_json(pkg_path, package_json)
+    success, output = _run_npm(["install"], repo_root)
+
+    if not success:
+        logger.warning("Second-pass npm install failed — reverting overrides")
+        _write_package_json(pkg_path, backup_json)
+        for pkg_name, old_ver, new_ver in changed:
+            fix = AppliedFix(
+                package_name=pkg_name,
+                action=RemediationAction.NPM_OVERRIDE.value,
+                old_version=old_ver,
+                new_version=new_ver,
+                file_changed=str(pkg_path.relative_to(repo_root)),
+                vulnerability_ids=[],
+                success=False,
+                error=f"Second-pass npm install failed:\n{output[:2000]}",
+            )
+            result.applied.append(fix)
+            result.errors.append(f"Second-pass override failed for {pkg_name}")
+        return result
+
+    for pkg_name, old_ver, new_ver in changed:
+        fix = AppliedFix(
+            package_name=pkg_name,
+            action=RemediationAction.NPM_OVERRIDE.value,
+            old_version=old_ver,
+            new_version=new_ver,
+            file_changed=str(pkg_path.relative_to(repo_root)),
+            vulnerability_ids=[],
+            success=True,
+        )
+        result.applied.append(fix)
+
+    result.changed_files = [
+        str(pkg_path.relative_to(repo_root)),
+        *([str(repo_root / "package-lock.json")]
+          if (repo_root / "package-lock.json").exists() else []),
+    ]
+    return result
 
 
 # ── Main executor ─────────────────────────────────────────────────────────────
@@ -277,6 +358,7 @@ def execute_remediation_plan(
             RemediationAction.MANUAL_REVIEW,
             RemediationAction.NO_FIX_AVAILABLE,
             RemediationAction.ALREADY_FIXED,
+            RemediationAction.REPLACE_PACKAGE,  # always requires human action
         ):
             logger.info("  → SKIPPED (%s)", item.action.value)
             result.skipped.append(item)
@@ -291,6 +373,16 @@ def execute_remediation_plan(
         try:
             if item.action == RemediationAction.UPGRADE_DIRECT:
                 fix = _apply_direct_upgrade(item, package_json_path, repo_root)
+                # Auto-fallback: if the package is not in package.json (it's a
+                # transitive dep), try an npm override before giving up.
+                if not fix.success and "not found in package.json" in (fix.error or ""):
+                    logger.info(
+                        "  → Direct upgrade failed (transitive dep) — falling back to npm override for %s",
+                        item.package_name,
+                    )
+                    fix = _apply_npm_override(item, package_json_path, repo_root)
+                    if fix.success:
+                        fix.action = RemediationAction.NPM_OVERRIDE.value
 
             elif item.action == RemediationAction.NPM_OVERRIDE:
                 fix = _apply_npm_override(item, package_json_path, repo_root)
@@ -303,12 +395,6 @@ def execute_remediation_plan(
                     item.package_name,
                 )
                 fix = _apply_npm_override(item, package_json_path, repo_root)
-
-            elif item.action == RemediationAction.REPLACE_PACKAGE:
-                # Should have been caught by requires_human_approval, but double-check
-                logger.warning("  → SKIPPED: replace_package requires manual action")
-                result.skipped.append(item)
-                continue
 
             else:
                 logger.warning("  → Unknown action: %s", item.action.value)
