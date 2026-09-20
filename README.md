@@ -265,7 +265,7 @@ Even after you approve, these flagged items are **skipped by the executor** — 
 python -m pytest tests/ -v
 ```
 
-All 39 tests pass with no external dependencies (LLM calls and npm are mocked in executor tests).
+All 40 tests pass with no external dependencies (LLM calls and npm are mocked in executor tests).
 
 ---
 
@@ -283,9 +283,9 @@ Only do this if:
 
 | Error | Solution |
 |---|---|
-| `ANTHROPIC_AUTH_TOKEN environment variable is not set` | Add token to `.env` file |
-| `ANTHROPIC_BASE_URL environment variable is not set` | Add base URL to `.env` file |
-| `ANTHROPIC_DEFAULT_OPUS_MODEL environment variable is not set` | Add model name to `.env` file |
+| `LLM_API_KEY is not set` | Add your ICA developer API key to `.env` file |
+| `LLM_BASE_URL is not set` | Add your ICA gateway base URL to `.env` file |
+| `LLM_MODEL is not set` | Add your LLM model ID (e.g. `gpt-5.4`) to `.env` file |
 | `GITHUB_TOKEN environment variable is not set` | Generate token at github.com/settings/tokens |
 | `Repository path does not exist` | Check `--repo-path` argument |
 | `Base branch 'main' not found` | Set `--base-branch` to your actual branch name |
